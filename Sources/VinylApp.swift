@@ -12,7 +12,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var artworkTask: Task<Void, Never>?
     private var notificationFetchTask: Task<Void, Never>?
     private var lyricsFetchTask: Task<Void, Never>?
-    private var currentTrackKey = ""
     
     func applicationDidFinishLaunching(_ notification: Notification) {
         stateActor = AppStateActor()
@@ -63,91 +62,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     
     private func performFetch() async {
+        let state: PlayerState
         do {
-            let state = try await bridge.fetchCurrentState()
-            await stateActor.updatePlayback(state: state)
-            
-            let track: Track?
-            switch state {
-            case .playing(let t, _), .paused(let t, _):
-                track = t
-            default:
-                track = nil
-            }
-            
-            if let track = track {
-                let newTrackKey = track.trackKey
-                if newTrackKey != currentTrackKey && !newTrackKey.isEmpty {
-                    currentTrackKey = newTrackKey
-                    print("Now playing: \(track.title) by \(track.artist)")
-                    
-                    artworkTask?.cancel()
-                    artworkTask = Task {
-                        let artworkData = await bridge.fetchArtwork(for: track.player)
-                        guard !Task.isCancelled else { return }
-                        await stateActor.setArtwork(artworkData)
-                    }
-                    
-                    // Older versions could cache an empty array for plain lyrics with section headings.
-                    if let cached = await stateActor.getCachedLyrics(forKey: newTrackKey), !cached.isEmpty {
-                        await stateActor.setLyricsLoaded(cached, forKey: newTrackKey)
-                    } else {
-                        await stateActor.setLyricsLoading()
-                        
-                        lyricsFetchTask?.cancel()
-                        lyricsFetchTask = Task {
-                            var lyricsLines: [LyricLine]? = nil
-                            var fetchError: Error? = nil
-                            
-                            // 1. Try LRCLIB
-                            do {
-                                print("Fetching lrclib lyrics for \(track.title)")
-                                lyricsLines = try await client.fetchLyrics(
-                                    track: track.title,
-                                    artist: track.artist,
-                                    album: track.album,
-                                    duration: track.duration
-                                )
-                                print("Successfully fetched lrclib lyrics")
-                            } catch {
-                                if Task.isCancelled { return }
-                                print("Failed to fetch lrclib lyrics: \(error)")
-                                fetchError = error
-                            }
-                            
-                            guard !Task.isCancelled else { return }
-                            
-                            // 2. Fallback to Apple Music Native Offline
-                            if lyricsLines == nil && track.player == "Music" {
-                                if let nativeText = await bridge.fetchAppleMusicLyrics() {
-                                    print("Fallback: Fetched native lyrics for \(track.title)")
-                                    lyricsLines = client.parseLyrics(nativeText)
-                                } else {
-                                    print("Fallback: No native lyrics found for \(track.title)")
-                                }
-                            }
-                            
-                            guard !Task.isCancelled else { return }
-                            
-                            if let finalLyrics = lyricsLines {
-                                await stateActor.setLyricsLoaded(finalLyrics, forKey: newTrackKey)
-                            } else if let error = fetchError {
-                                await stateActor.setLyricsError(error.localizedDescription, forKey: newTrackKey)
-                            } else {
-                                await stateActor.setLyricsError("Lyrics not found", forKey: newTrackKey)
-                            }
-                        }
-                    }
-                }
-            } else {
-                currentTrackKey = ""
-            }
+            state = try await bridge.fetchCurrentState()
         } catch {
             print("Polling error: \(error)")
-            await stateActor.updatePlayback(state: .notRunning)
+            state = .notRunning
+        }
+        guard !Task.isCancelled else { return }
+
+        let change = await stateActor.updatePlayback(state: state)
+        if case .unchanged = change { return }
+        artworkTask?.cancel()
+        lyricsFetchTask?.cancel()
+
+        guard case let .trackChanged(track, needsLyrics) = change else { return }
+        let newTrackKey = track.trackKey
+        print("Now playing: \(track.title) by \(track.artist)")
+
+        artworkTask = Task {
+            let artworkData = await bridge.fetchArtwork(for: track.player)
+            guard !Task.isCancelled else { return }
+            await stateActor.setArtwork(artworkData, forKey: newTrackKey)
+        }
+
+        guard needsLyrics else { return }
+        lyricsFetchTask = Task {
+            var lyricsLines: [LyricLine]? = nil
+            var fetchError: Error? = nil
+
+            // 1. Try LRCLIB
+            do {
+                print("Fetching lrclib lyrics for \(track.title)")
+                lyricsLines = try await client.fetchLyrics(
+                    track: track.title,
+                    artist: track.artist,
+                    album: track.album,
+                    duration: track.duration
+                )
+                print("Successfully fetched lrclib lyrics")
+            } catch {
+                if Task.isCancelled { return }
+                print("Failed to fetch lrclib lyrics: \(error)")
+                fetchError = error
+            }
+
+            guard !Task.isCancelled else { return }
+
+            // 2. Fallback to Apple Music Native Offline
+            if lyricsLines == nil && track.player == "Music" {
+                if let nativeText = await bridge.fetchAppleMusicLyrics() {
+                    print("Fallback: Fetched native lyrics for \(track.title)")
+                    lyricsLines = client.parseLyrics(nativeText)
+                } else {
+                    print("Fallback: No native lyrics found for \(track.title)")
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+
+            if let finalLyrics = lyricsLines {
+                await stateActor.setLyricsLoaded(finalLyrics, forKey: newTrackKey)
+            } else if let error = fetchError {
+                await stateActor.setLyricsError(error.localizedDescription, forKey: newTrackKey)
+            } else {
+                await stateActor.setLyricsError("Lyrics not found", forKey: newTrackKey)
+            }
         }
     }
-    
+
     private func startPollingLoop() async {
         while true {
             guard !Task.isCancelled else { break }
@@ -166,20 +149,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startUpdateLoop() async {
         while true {
             guard !Task.isCancelled else { break }
-            let playbackInfo = await stateActor.getState()
-            let lyricsInfo = await stateActor.getLyrics()
-            let artworkData = await stateActor.getArtwork()
-            
-            let artworkImage = artworkData != nil ? NSImage(data: artworkData!) : nil
-            
+            let snapshot = await stateActor.displaySnapshot()
             menuEngine.update(
-                state: playbackInfo.state,
-                lyrics: lyricsInfo.lyrics,
-                status: lyricsInfo.status,
-                artwork: artworkImage,
-                lastUpdated: playbackInfo.lastUpdated
+                state: snapshot.state,
+                lyrics: snapshot.lyrics,
+                status: snapshot.status,
+                artwork: snapshot.artwork.flatMap { NSImage(data: $0) },
+                lastUpdated: snapshot.lastUpdated
             )
-            
+
             do {
                 try await Task.sleep(nanoseconds: 100_000_000) // 100ms
             } catch {
