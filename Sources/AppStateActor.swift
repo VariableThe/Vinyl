@@ -48,9 +48,35 @@ public actor AppStateActor {
         }
     }
     
-    public func updatePlayback(state newState: PlayerState) {
+    public enum PlaybackChange: Equatable, Sendable {
+        case unchanged
+        case inactive
+        case trackChanged(Track, needsLyrics: Bool)
+    }
+
+    @discardableResult
+    public func updatePlayback(state newState: PlayerState) -> PlaybackChange {
+        let previousKey = activeTrackKey
         self.state = newState
         self.lastUpdated = Date()
+
+        guard previousKey != activeTrackKey else { return .unchanged }
+        currentArtwork = nil
+        switch newState {
+        case .stopped, .notRunning:
+            currentLyrics = []
+            lyricsStatus = .none
+            return .inactive
+        case .playing(let track, _), .paused(let track, _):
+            // Older caches may contain empty arrays for plain lyrics with section headings.
+            if let cached = lyricsCache[track.trackKey], !cached.isEmpty {
+                currentLyrics = cached
+                lyricsStatus = .loaded
+                return .trackChanged(track, needsLyrics: false)
+            }
+            setLyricsLoading()
+            return .trackChanged(track, needsLyrics: true)
+        }
     }
     
     private var activeTrackKey: String? {
@@ -99,12 +125,18 @@ public actor AppStateActor {
         return (currentLyrics, lyricsStatus)
     }
     
-    public func setArtwork(_ data: Data?) {
+    public func setArtwork(_ data: Data?, forKey key: String) {
+        guard key == activeTrackKey else { return }
         self.currentArtwork = data
     }
     
     public func getArtwork() -> Data? {
         return currentArtwork
+    }
+
+    // Keep a track change from splitting one display update across two songs.
+    func displaySnapshot() -> (state: PlayerState, lastUpdated: Date, lyrics: [LyricLine], status: LyricsStatus, artwork: Data?) {
+        (state, lastUpdated, currentLyrics, lyricsStatus, currentArtwork)
     }
 }
 
