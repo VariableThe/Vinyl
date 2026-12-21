@@ -16,3 +16,5 @@ jobs:
       run: swift build
     - name: Run Tests
       run: swift test
+    - name: Build and verify the release archive
+      run: bash scripts/archive-release.sh 0.0.0

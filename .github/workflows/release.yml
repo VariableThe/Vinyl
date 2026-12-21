@@ -8,54 +8,40 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: vinyl-release
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: macos-latest
-    
+    timeout-minutes: 20
     steps:
-    - uses: actions/checkout@v4
-      with:
-        fetch-depth: 0 # Required for the tag action to see history
-    
-    - name: Bump version and push tag
-      id: tag_version
-      uses: mathieudutour/github-tag-action@v6.2
-      with:
-        github_token: ${{ secrets.GITHUB_TOKEN }}
-        
-    - name: Build App
-      run: make app VERSION=${{ steps.tag_version.outputs.new_version }}
-      
-    - name: Zip App
-      run: zip -r Vinyl.zip Vinyl.app
-      
-    - name: Create Release
-      uses: softprops/action-gh-release@v3
-      with:
-        tag_name: ${{ steps.tag_version.outputs.new_tag }}
-        files: Vinyl.zip
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0 # Required for the tag action to see history
+          persist-credentials: false
 
-    - name: Checkout tap
-      uses: actions/checkout@v4
-      with:
-        repository: VariableThe/homebrew-tap
-        token: ${{ secrets.TAP_GITHUB_TOKEN }}
-        path: homebrew-tap
+      - name: Test
+        run: swift test
 
-    - name: Update Homebrew tap
-      run: |
-        cd homebrew-tap
-        # Calculate SHA256 of the new zip
-        SHA256=$(shasum -a 256 ../Vinyl.zip | awk '{print $1}')
-        VERSION="${{ steps.tag_version.outputs.new_version }}"
-        
-        # Update version and sha256 in the Cask
-        sed -i '' "s/version \".*\"/version \"$VERSION\"/g" Casks/vinyl.rb
-        sed -i '' "s/sha256 \".*\"/sha256 \"$SHA256\"/g" Casks/vinyl.rb
-        
-        # Commit and push
-        git config user.name "github-actions[bot]"
-        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-        git add Casks/vinyl.rb
-        git commit -m "Bump Vinyl to v$VERSION"
-        git push
+      - name: Choose the next version
+        id: version
+        uses: mathieudutour/github-tag-action@a22cf08638b34d5badda920f9daf6e72c477b07b # v6.2
+        with:
+          github_token: ${{ github.token }}
+          dry_run: true # The tag is created with the release, after the checks
+
+      - name: Build and verify the archive
+        env:
+          VERSION: ${{ steps.version.outputs.new_version }}
+        run: bash scripts/archive-release.sh "$VERSION"
+
+      # The Homebrew tap polls releases and opens its own verified update.
+      - name: Publish the verified archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.new_tag }}
+        run: |
+          gh release create "$TAG" Vinyl.zip Vinyl.zip.sha256 \
+            --target "$GITHUB_SHA" --generate-notes --title "$TAG"
